@@ -137,9 +137,11 @@ class DiffusionPrior:
         num_respaced_steps: int = 100,
     ) -> "DiffusionPrior":
         """Colab-only factory: loads the real guided-diffusion ADM U-Net +
-        public checkpoint. Requires `pip install git+
-        https://github.com/openai/guided-diffusion.git` (pinned in
-        requirements.txt) and the checkpoint file downloaded/cached to Drive --
+        public checkpoint. Requires the `guided_diffusion` package importable
+        (the Colab notebook clones openai/guided-diffusion and adds it to
+        sys.path directly -- NOT via `pip install`, which installs that
+        repo's metadata but zero actual .py files, a verified upstream
+        packaging bug) and the checkpoint file downloaded/cached to Drive --
         both are set up by the Colab notebook, not here. NOT run locally (552M
         params, ~2.1GB checkpoint) -- see CLAUDE.md's Colab execution policy.
         """
@@ -149,6 +151,15 @@ class DiffusionPrior:
             create_model_and_diffusion,
         )
 
+        # These exact values (beyond model_and_diffusion_defaults()'s own
+        # defaults) are the official training config for this specific
+        # checkpoint (OpenAI's 256x256_diffusion_uncond.pt), per
+        # guided-diffusion's own README model-flags for that checkpoint.
+        # num_head_channels and resblock_updown in particular change the
+        # U-Net's actual module structure (attention head splitting and
+        # how up/downsampling is wired into the ResBlocks) -- getting these
+        # wrong produces a state_dict key/shape mismatch on load_state_dict,
+        # not a silent error.
         defaults = model_and_diffusion_defaults()
         defaults.update(
             image_size=image_size,
@@ -159,7 +170,10 @@ class DiffusionPrior:
             learn_sigma=True,
             diffusion_steps=1000,
             noise_schedule="linear",
-            use_fp16=False,
+            num_head_channels=64,
+            resblock_updown=True,
+            use_scale_shift_norm=True,  # already model_and_diffusion_defaults()'s own default; set explicitly for clarity
+            use_fp16=False,  # we run inference in fp32; this flag only affects an opt-in .convert_to_fp16() call we never make, not the checkpoint's parameter shapes
         )
         model, _diffusion = create_model_and_diffusion(**defaults)
         state_dict = torch.load(checkpoint_path, map_location=device)
