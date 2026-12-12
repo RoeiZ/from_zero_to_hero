@@ -49,6 +49,54 @@ from typing import Callable
 import torch
 
 
+def wrap_rgb_only_model_for_grayscale(
+    model: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Adapts an RGB-only (in_channels=3, fixed by the checkpoint's own training
+    config) noise-prediction network so it can also be called with grayscale
+    (C=1) inputs.
+
+    Why this exists: the public `256x256_diffusion_uncond.pt` checkpoint is
+    OpenAI's unconditional ImageNet model, trained ONLY on 3-channel RGB -- there
+    is no official grayscale variant. The paper itself runs APD-Net on grayscale
+    Set5 images (Eq. 1-2) with this same frozen prior, but does not specify how a
+    3-channel-only network is applied to 1-channel inputs. This is NOT a value or
+    procedure taken from the paper -- it is our own explicitly-flagged
+    approximation: replicate the single channel into pseudo-RGB (R=G=B) before
+    the frozen network, then average the 3 output channels back down to 1.
+
+    Shapes: x_t [B,1,H,W] -> replicated x_t_rgb [B,3,H,W] -> raw network output
+    [B,3,H,W] (plain) or [B,6,H,W] (learn_sigma: predicted-noise and
+    predicted-variance halves, each 3-channel) -> averaged back to [B,1,H,W] or
+    [B,2,H,W] respectively, so the wrapped callable's output channel count stays
+    consistent with `DiffusionPrior.predict_noise`'s generic contract (C or 2C
+    relative to the input's C). Any x_t with C != 1 (e.g. the real C=3 color
+    mode) is passed through unchanged -- the wrapping only triggers for C=1.
+
+    Consequence for reproduction claims: averaging the 3 channel-wise noise
+    predictions is an approximation, not mathematically equivalent to a
+    genuinely-grayscale-trained network's output -- treat any grayscale-mode
+    PSNR/SSIM numbers as indicative of this adapted pipeline, not a claim that
+    matches a grayscale-specific prior.
+    """
+
+    def wrapped_model(x_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        num_channels = x_t.shape[-3]
+        if num_channels != 1:
+            return model(x_t, t)
+
+        x_t_rgb = x_t.repeat(1, 3, 1, 1)               # [B,1,H,W] -> [B,3,H,W], R=G=B
+        raw_output_rgb = model(x_t_rgb, t)             # [B,3,H,W] or [B,6,H,W] (learn_sigma)
+        if raw_output_rgb.shape[-3] == 2 * 3:
+            noise_rgb, variance_rgb = raw_output_rgb.chunk(2, dim=-3)      # each [B,3,H,W]
+            noise = noise_rgb.mean(dim=-3, keepdim=True)                  # [B,3,H,W] -> [B,1,H,W]
+            variance = variance_rgb.mean(dim=-3, keepdim=True)            # [B,3,H,W] -> [B,1,H,W]
+            return torch.cat([noise, variance], dim=-3)                   # [B,2,H,W]
+        return raw_output_rgb.mean(dim=-3, keepdim=True)                  # [B,3,H,W] -> [B,1,H,W]
+
+    return wrapped_model
+
+
 def linear_beta_schedule(num_steps: int = 1000, beta_start: float = 1e-4, beta_end: float = 0.02) -> torch.Tensor:
     """The original (full-length) training schedule the public ADM checkpoint
     used. Returns betas, shape [num_steps]."""
@@ -185,8 +233,11 @@ class DiffusionPrior:
         respaced_timesteps = respace_timesteps(original_num_steps=1000, num_respaced_steps=num_respaced_steps)
         alpha_bar_respaced = alphas_cumprod[respaced_timesteps].to(device)
 
-        def model_fn(x_t, t):
-            return model(x_t, t)
+        # This checkpoint is RGB-only (in_channels=3); grayscale (C=1) inputs
+        # need the pseudo-RGB replicate/average adapter -- see
+        # wrap_rgb_only_model_for_grayscale's docstring for the explicit,
+        # flagged deviation this introduces relative to the paper.
+        model_fn = wrap_rgb_only_model_for_grayscale(model)
 
         return cls(model=model_fn, alpha_bar_respaced=alpha_bar_respaced, respaced_timesteps=respaced_timesteps.to(device))
 
@@ -246,6 +297,38 @@ def run_smoke_test(device: torch.device):
     noise_split = prior_learn_sigma.predict_noise(x_t, t=3)
     assert noise_split.shape == x_t.shape, "learn_sigma output must be split down to [B,C,H,W]"
     print(f"learn_sigma [B,2C,H,W] stub: predict_noise shape {tuple(noise_split.shape)} OK (variance half discarded)")
+
+    print("\n--- wrap_rgb_only_model_for_grayscale: adapts a fixed-3-channel stub to C=1 input ---")
+
+    def rgb_only_stub_plain(x_t, t):
+        assert x_t.shape[-3] == 3, f"stub only accepts 3-channel input, got {x_t.shape[-3]}"
+        return x_t * 2.0  # deterministic, channel-dependent-free function for an easy mean check
+
+    def rgb_only_stub_learn_sigma(x_t, t):
+        assert x_t.shape[-3] == 3, f"stub only accepts 3-channel input, got {x_t.shape[-3]}"
+        return torch.cat([x_t * 2.0, x_t * 3.0], dim=-3)  # [B,6,H,W]: noise half, variance half
+
+    grayscale_x_t = torch.randn(2, 1, 8, 8, device=device)
+
+    wrapped_plain = wrap_rgb_only_model_for_grayscale(rgb_only_stub_plain)
+    output_plain = wrapped_plain(grayscale_x_t, torch.zeros(2, dtype=torch.long, device=device))
+    assert output_plain.shape == grayscale_x_t.shape, "plain wrapped output must stay C=1"
+    expected_plain = grayscale_x_t * 2.0  # R=G=B replicated input -> stub doubles each -> mean of 3 identical values is unchanged
+    assert torch.allclose(output_plain, expected_plain, atol=1e-6), "replicate+average round-trip must be exact when all 3 channels are identical"
+    print(f"plain stub: wrapped output shape {tuple(output_plain.shape)} OK, round-trip exact")
+
+    wrapped_learn_sigma = wrap_rgb_only_model_for_grayscale(rgb_only_stub_learn_sigma)
+    output_learn_sigma = wrapped_learn_sigma(grayscale_x_t, torch.zeros(2, dtype=torch.long, device=device))
+    assert output_learn_sigma.shape == (2, 2, 8, 8), "learn_sigma wrapped output must be [B,2,H,W] for C=1 input"
+    expected_noise, expected_variance = grayscale_x_t * 2.0, grayscale_x_t * 3.0
+    assert torch.allclose(output_learn_sigma[:, 0:1], expected_noise, atol=1e-6)
+    assert torch.allclose(output_learn_sigma[:, 1:2], expected_variance, atol=1e-6)
+    print(f"learn_sigma stub: wrapped output shape {tuple(output_learn_sigma.shape)} OK, noise/variance halves both exact")
+
+    color_x_t = torch.randn(2, 3, 8, 8, device=device)
+    passthrough_output = wrapped_plain(color_x_t, torch.zeros(2, dtype=torch.long, device=device))
+    assert torch.equal(passthrough_output, rgb_only_stub_plain(color_x_t, None)), "C=3 input must pass through unmodified, not be re-wrapped"
+    print("C=3 input bypasses the grayscale adapter unchanged, as expected")
 
     print("\n--- paper's 1-indexed t convention: t=0 is the special clean case ---")
     assert prior_plain.alpha_bar(0).item() == 1.0, "alpha_bar_0 must be exactly 1 (clean/no-noise case)"
