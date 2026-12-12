@@ -195,6 +195,19 @@ expected gradients, one optimizer step, and device compatibility.
 A smoke test is NOT evidence that the model trains correctly or
 reproduces a paper.
 
+## Progress Reporting
+
+Any loop that runs for more than a few seconds (training epochs,
+diffusion sampling, parameter sweeps, dataset downloads/validation,
+batched reconstruction/evaluation over multiple images or configs) must
+print periodic progress -- an iteration/step counter, what is currently
+being processed, and/or elapsed time -- rather than running silently
+until a single final summary line. Colab cells with no output for
+minutes look stuck/hung even when they are working correctly.
+
+Plain `print(..., flush=True)` is sufficient; do not add a progress-bar
+dependency (e.g. `tqdm`) unless one is already in use in that file.
+
 ## Training Scripts
 
 Prefer Colab launching commands such as:

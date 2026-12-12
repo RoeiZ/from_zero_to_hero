@@ -36,6 +36,7 @@ loads or reloads model weights, so sweeping many `APDNetConfig`s in a loop never
 repeats that expensive step.
 """
 
+import time
 from dataclasses import dataclass
 
 import torch
@@ -71,11 +72,19 @@ def reconstruct(
     image: torch.Tensor,
     config: APDNetConfig,
     generator: torch.Generator | None = None,
+    verbose: bool = False,
 ) -> dict:
     """Runs Algorithm 1 end-to-end for a batch of ground-truth images.
 
     image: [B,C,H,W], C=1 for grayscale or C=3 for expanded-Bayer color (must
     match config.bayer_gamma is None vs not-None). H==W==2**n.
+
+    verbose: if True, print one line per reverse-diffusion step (step
+    index/N, current t, elapsed time) -- each step is a full forward pass
+    through the 552M-param frozen prior, which can take seconds on GPU or
+    much longer on CPU, so a long sweep otherwise produces no output at all
+    until it finishes (see CLAUDE.md's Progress Reporting rule). Default
+    False so smoke tests and other programmatic callers stay silent.
 
     Returns a dict: {"reconstruction": x_0 [B,C,H,W], "pseudo_inverse" [B,C,H,W]
     (the Eq.9-style A+y, i.e. what Fig.4(b)'s "Pseudo-inverse" row visualizes),
@@ -122,7 +131,11 @@ def reconstruct(
     else:
         x_t = torch.randn(image.shape, device=image.device, dtype=image.dtype, generator=generator)
 
+    start_time = time.time()
     for step_index, t in enumerate(range(config.num_iterations, 0, -1)):
+        if verbose:
+            print(f"    step {step_index + 1}/{config.num_iterations} (t={t}), "
+                  f"elapsed {time.time() - start_time:.1f}s", flush=True)
         alpha_bar_t = prior.alpha_bar(t)
         predicted_noise = prior.predict_noise(x_t, t)                                    # eps_theta(x_t,t)
         x0_given_t = (x_t - torch.sqrt(1.0 - alpha_bar_t) * predicted_noise) / torch.sqrt(alpha_bar_t)  # Eq.8
@@ -139,6 +152,9 @@ def reconstruct(
 
         alpha_bar_prev = prior.alpha_bar(t - 1)                                          # t-1=0 -> alpha_bar=1 (clean)
         x_t = torch.sqrt(alpha_bar_prev) * x0_hat + torch.sqrt(1.0 - alpha_bar_prev) * predicted_noise  # Eq.7
+
+    if verbose:
+        print(f"    reconstruct() finished {config.num_iterations} steps in {time.time() - start_time:.1f}s", flush=True)
 
     return {
         "reconstruction": x_t,              # == x_0 after the t=1 iteration (alpha_bar_0=1 makes Eq.7 exact)
