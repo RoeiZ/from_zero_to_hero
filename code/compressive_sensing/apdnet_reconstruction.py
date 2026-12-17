@@ -18,6 +18,21 @@ inconsistent with its own x_N initialization one line above -- we implement the
 sensible reading, looping t=N,...,1; this is a resolved apparent typo in the
 paper's pseudocode, not a deviation from its stated intent.)
 
+Pixel-value domain mismatch (NOT stated in the paper, a necessary implementation
+choice for using the public pretrained checkpoint correctly): the physics layer
+(A, A+ in apdnet_forward_model.py) models real sensor intensities, so y, the
+pseudo-inverse, and the final reconstruction are all naturally [0,1]-valued
+pixels. The pretrained ADM checkpoint (apdnet_diffusion_prior.py), however, was
+trained with images rescaled to [-1,1] (the standard guided-diffusion/DDPM
+convention) -- its forward-noising schedule only drives x_T to a clean N(0,I) if
+x_0 is roughly zero-mean, full-amplitude data, which [0,1] images are not (they
+are strictly positive, mean~0.5). Feeding [0,1]-valued images straight into
+eps_theta would be an out-of-distribution input relative to training, so `reconstruct`
+below runs the Eq.7/8 diffusion recursion entirely in the network's native [-1,1]
+domain, converting to/from the physical [0,1] domain only at the two places that
+touch real pixel values: the Eq.9 projection (which must apply A/A+ to actual
+[0,1] intensities) and the final returned reconstruction.
+
 `APDNetConfig` exposes every knob the project plan calls for comparing "flavours"
 without re-loading the frozen diffusion model: sampling_ratio, num_iterations (N),
 beta, which modulation-pattern ordering (reusing apdnet_forward_model's cake_cutting
@@ -124,11 +139,18 @@ def reconstruct(
     )
 
     if config.physics_init:
+        # pseudo_inverse_estimate is a physical [0,1] pixel estimate (A+y); eps_theta
+        # expects the network's native [-1,1] domain, so convert the *mean* we
+        # initialize around before adding diffusion-schedule noise, matching how a
+        # clean x_0 in [-1,1] would be noised to this same alpha_bar (Eq.6).
+        pseudo_inverse_zspace = 2.0 * pseudo_inverse_estimate - 1.0  # [0,1] -> [-1,1]
         init_std = torch.sqrt(1.0 - prior.alpha_bar(config.num_iterations - 1))
-        x_t = pseudo_inverse_estimate + init_std * torch.randn(
+        x_t = pseudo_inverse_zspace + init_std * torch.randn(
             image.shape, device=image.device, dtype=image.dtype, generator=generator
         )
     else:
+        # Pure noise is the same object in both domains (zero-mean, no pixel content
+        # to rescale), so no conversion is needed here.
         x_t = torch.randn(image.shape, device=image.device, dtype=image.dtype, generator=generator)
 
     start_time = time.time()
@@ -137,27 +159,35 @@ def reconstruct(
             print(f"    step {step_index + 1}/{config.num_iterations} (t={t}), "
                   f"elapsed {time.time() - start_time:.1f}s", flush=True)
         alpha_bar_t = prior.alpha_bar(t)
-        predicted_noise = prior.predict_noise(x_t, t)                                    # eps_theta(x_t,t)
-        x0_given_t = (x_t - torch.sqrt(1.0 - alpha_bar_t) * predicted_noise) / torch.sqrt(alpha_bar_t)  # Eq.8
+        predicted_noise = prior.predict_noise(x_t, t)                                    # eps_theta(x_t,t), x_t in [-1,1]
+        x0_given_t = (x_t - torch.sqrt(1.0 - alpha_bar_t) * predicted_noise) / torch.sqrt(alpha_bar_t)  # Eq.8, still [-1,1]
 
         apply_projection = (step_index % config.project_every_k_steps == 0)
         if apply_projection:
-            measured_from_estimate = measure_image(x0_given_t, coefficient_mask, hadamard_matrix, channel_index)
-            correction = pseudo_inverse_image(
+            # A/A+ (measure_image/pseudo_inverse_image) model the real sensor and
+            # must act on physical [0,1] pixel intensities, so convert the diffusion
+            # estimate into that domain only for this projection, then convert the
+            # corrected estimate back to [-1,1] before resuming the diffusion recursion.
+            x0_given_t_pixel = (x0_given_t + 1.0) / 2.0                                 # [-1,1] -> [0,1]
+            measured_from_estimate = measure_image(x0_given_t_pixel, coefficient_mask, hadamard_matrix, channel_index)
+            correction_pixel = pseudo_inverse_image(
                 measured_from_estimate - measurements, coefficient_mask, hadamard_matrix, channel_index
             )
-            x0_hat = x0_given_t - config.beta * correction                              # Eq.9
+            x0_hat_pixel = x0_given_t_pixel - config.beta * correction_pixel            # Eq.9, in pixel domain
+            x0_hat = 2.0 * x0_hat_pixel - 1.0                                           # [0,1] -> [-1,1]
         else:
             x0_hat = x0_given_t
 
         alpha_bar_prev = prior.alpha_bar(t - 1)                                          # t-1=0 -> alpha_bar=1 (clean)
-        x_t = torch.sqrt(alpha_bar_prev) * x0_hat + torch.sqrt(1.0 - alpha_bar_prev) * predicted_noise  # Eq.7
+        x_t = torch.sqrt(alpha_bar_prev) * x0_hat + torch.sqrt(1.0 - alpha_bar_prev) * predicted_noise  # Eq.7, [-1,1]
 
     if verbose:
         print(f"    reconstruct() finished {config.num_iterations} steps in {time.time() - start_time:.1f}s", flush=True)
 
+    reconstruction_pixel = (x_t + 1.0) / 2.0  # == x_0 after t=1 (alpha_bar_0=1 makes Eq.7 exact); back to [0,1] for
+                                               # display/PSNR/SSIM, which (like `image`/`pseudo_inverse`) are pixel-domain
     return {
-        "reconstruction": x_t,              # == x_0 after the t=1 iteration (alpha_bar_0=1 makes Eq.7 exact)
+        "reconstruction": reconstruction_pixel,
         "pseudo_inverse": pseudo_inverse_estimate,
         "measurements": measurements,
         "coefficient_mask": coefficient_mask,
@@ -192,16 +222,25 @@ def run_smoke_test(device: torch.device):
 
     def make_oracle_prior(pseudo_inverse_image: torch.Tensor) -> DiffusionPrior:
         """Returns a DiffusionPrior whose stub model always makes Eq.8's
-        x_{0|t} equal `pseudo_inverse_image` exactly, by solving Eq.8's formula
-        backwards for the epsilon that would produce it."""
+        x_{0|t} equal `pseudo_inverse_image` (a physical [0,1] pixel estimate)
+        exactly, by solving Eq.8's formula backwards for the epsilon that would
+        produce it. `reconstruct` now treats x_{0|t} as living in the diffusion
+        prior's native [-1,1] domain (see module docstring), so the oracle's
+        target must be the [-1,1] representation of `pseudo_inverse_image`, not
+        the raw [0,1] pixel values -- `reconstruct`'s own [-1,1]->[0,1] conversion
+        at the projection step and final return then recovers exactly
+        `pseudo_inverse_image` again, which is what the residual checks below
+        compare against."""
+
+        pseudo_inverse_zspace = 2.0 * pseudo_inverse_image - 1.0  # [0,1] -> [-1,1]
 
         def oracle_model(x_t, t_batch):
             original_t = t_batch[0].item()
             local_index = (respaced_timesteps == original_t).nonzero(as_tuple=True)[0].item()
             alpha_bar_t = alpha_bar_respaced[local_index]
-            # Solve Eq.8 for eps given the desired x0_given_t == pseudo_inverse_image:
+            # Solve Eq.8 for eps given the desired x0_given_t == pseudo_inverse_zspace:
             #   x0 = (x_t - sqrt(1-a)*eps) / sqrt(a)  =>  eps = (x_t - sqrt(a)*x0) / sqrt(1-a)
-            return (x_t - torch.sqrt(alpha_bar_t) * pseudo_inverse_image) / torch.sqrt(1.0 - alpha_bar_t)
+            return (x_t - torch.sqrt(alpha_bar_t) * pseudo_inverse_zspace) / torch.sqrt(1.0 - alpha_bar_t)
 
         return DiffusionPrior(model=oracle_model, alpha_bar_respaced=alpha_bar_respaced, respaced_timesteps=respaced_timesteps)
 
