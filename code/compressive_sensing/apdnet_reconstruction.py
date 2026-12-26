@@ -157,6 +157,7 @@ def reconstruct(
     for step_index, t in enumerate(range(config.num_iterations, 0, -1)):
         if verbose:
             print(f"    step {step_index + 1}/{config.num_iterations} (t={t}), "
+                  f"x_t range=[{x_t.min().item():.3f}, {x_t.max().item():.3f}], "
                   f"elapsed {time.time() - start_time:.1f}s", flush=True)
         alpha_bar_t = prior.alpha_bar(t)
         predicted_noise = prior.predict_noise(x_t, t)                                    # eps_theta(x_t,t), x_t in [-1,1]
@@ -177,6 +178,14 @@ def reconstruct(
             x0_hat = 2.0 * x0_hat_pixel - 1.0                                           # [0,1] -> [-1,1]
         else:
             x0_hat = x0_given_t
+
+        if verbose:
+            # x0_given_t/x0_hat are expected to stay roughly within [-1,1] (the diffusion
+            # prior's native domain) -- a range growing far beyond that over iterations
+            # indicates the unprojected (model-filled) subspace is drifting/diverging,
+            # which the final single clamp-to-[0,1] in the caller would otherwise hide.
+            print(f"        x0_given_t range=[{x0_given_t.min().item():.3f}, {x0_given_t.max().item():.3f}], "
+                  f"x0_hat range=[{x0_hat.min().item():.3f}, {x0_hat.max().item():.3f}]", flush=True)
 
         alpha_bar_prev = prior.alpha_bar(t - 1)                                          # t-1=0 -> alpha_bar=1 (clean)
         x_t = torch.sqrt(alpha_bar_prev) * x0_hat + torch.sqrt(1.0 - alpha_bar_prev) * predicted_noise  # Eq.7, [-1,1]
